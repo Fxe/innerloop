@@ -1,0 +1,452 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+
+\newcommand{\Gset}{\mathcal{G}}
+\newcommand{\card}[1]{\lvert #1 \rvert}
+\newcommand{\fc}{F}
+\newcommand{\up}{X}
+\newcommand{\dn}{Y}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{Neighbourhood-Conditioned Gene Function Scoring and Re-annotation:\\
+Methodology}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We describe a corpus-based method for (i) scoring how well an existing gene
+annotation fits its genomic neighbourhood and (ii) proposing alternative
+functions for unannotated or mis-annotated genes. A reference corpus of
+annotated genomes is summarised by a hierarchical estimator of the conditional
+distribution of a gene's neighbours given its function. A conformity scorer
+turns per-window log-probabilities into per-function $z$-scores against an
+empirical null, and a Bayesian inversion of the same estimator imputes the most
+likely center function from its context. Finally, we introduce a
+\emph{promiscuity-gated} re-annotation rule that suppresses the large number of
+low-confidence, hub-dominated suggestions produced by an ungated flag, reducing
+flagged hypothetical-gene re-annotations on a test genome from $286$ to $33$
+high-confidence calls while surfacing hub-dominated cases as a separate
+\code{WEAK} tier.
+\end{abstract}
+
+\section{Overview}
+
+The method operates on a reference corpus of $N$ annotated bacterial genomes.
+Each gene carries a RAST functional label. For every gene we consider its
+linear neighbourhood on the contig, in transcriptional ($5'\!\to\!3'$)
+orientation, and ask how predictable that gene's function is given its
+neighbours, and conversely which function the neighbourhood predicts.
+
+The pipeline has four stages:
+\begin{enumerate}[noitemsep]
+  \item \textbf{Window reconstruction} (\S\ref{sec:windows}): recover gene order
+        per contig and emit radius-1 (triple) and radius-2 (quintuple) windows.
+  \item \textbf{Estimation} (\S\ref{sec:estimator}): build a hierarchical
+        estimator of $P(\up,\dn \mid \fc)$ from corpus windows.
+  \item \textbf{Conformity scoring} (\S\ref{sec:conformity}): score each window
+        of a query genome and aggregate to per-gene $z$-scores and labels.
+  \item \textbf{Imputation and gated re-annotation}
+        (\S\ref{sec:imputation}--\ref{sec:gate}): invert the estimator to
+        predict the center function and apply the promiscuity gate.
+\end{enumerate}
+
+\paragraph{Notation.}
+$\fc$ denotes a center gene's function; $\up$ and $\dn$ its immediate upstream
+and downstream neighbour functions; $F_1$ and $F_2$ the outer (radius-2)
+flanking functions. A triple window is $(\up,\fc,\dn)$ and a quintuple window is
+$(F_1,\up,\fc,\dn,F_2)$. The unit of support is the \emph{distinct genome}: a
+genome contributes at most once to any window key. For a window key $k$ we write
+$\Gset(k) \subseteq \{1,\dots,N\}$ for the set of genomes in which $k$ is
+observed, and $\card{\Gset(k)}$ for its support.
+
+\section{Window reconstruction}
+\label{sec:windows}
+
+Input for each genome is a GFF annotation (feature $\to$ function) and an
+adjacency ``chain'' (a list of \code{ADJACENT\_TO} edges with per-feature
+coordinates and strand). For each contig we collect all features, sort them by
+start coordinate, and split into maximal strand-homogeneous runs (mixed-strand
+windows are discarded by default). An optional intergenic-gap filter further
+splits runs wherever the gap between consecutive genes exceeds a threshold
+(used for strict operon membership; disabled by default).
+
+Within each run the gene order is reversed when the run lies on the minus
+strand, so that all windows are read in transcriptional direction. Sliding
+windows of length $3$ and $5$ then yield the triples and quintuples. Any window
+containing a gene with no functional label is dropped. The resulting
+function-name tuples are the observations consumed by all downstream stages.
+
+\section{Hierarchical neighbourhood estimator}
+\label{sec:estimator}
+
+The estimator stores, for each center function $\fc$, the genome sets backing
+its observed neighbourhoods at two radii. It answers $P(\up,\dn \mid \fc)$
+through a back-off hierarchy, using the most specific tier with sufficient
+support and falling back otherwise. Two support thresholds govern back-off:
+$\tau_2$ (radius-2) and $\tau_1$ (radius-1).
+
+\begin{description}
+  \item[Tier 1 — \code{r2\_conditional}.] If the flanking context
+        $(\fc,F_1,F_2)$ is supported by at least $\tau_2$ genomes,
+        \[
+          P(\up,\dn \mid \fc,F_1,F_2)
+            = \frac{\card{\Gset(F_1,\up,\fc,\dn,F_2)}}{\card{\Gset(\fc,F_1,F_2)}}.
+        \]
+  \item[Tier 2 — \code{r2\_marginal}.] Else, if $\fc$ has radius-2 support
+        $\card{\Gset_{r2}(\fc)} \ge \tau_2$,
+        \[
+          P(\up,\dn \mid \fc)
+            = \frac{\card{\Gset_{r2}(\up,\fc,\dn)}}{\card{\Gset_{r2}(\fc)}},
+        \]
+        where $\Gset_{r2}(\up,\fc,\dn)$ aggregates over all flanking contexts.
+  \item[Tier 3 — \code{r1\_joint}.] Else, if $\fc$ has radius-1 support
+        $\card{\Gset_{r1}(\fc)} \ge \tau_1$ and the exact pair $(\up,\dn)$ was
+        seen,
+        \[
+          P(\up,\dn \mid \fc)
+            = \frac{\card{\Gset_{r1}(\up,\fc,\dn)}}{\card{\Gset_{r1}(\fc)}}.
+        \]
+  \item[Tier 4 — \code{r1\_independent}.] Else, factorise assuming conditional
+        independence of the two neighbours,
+        \[
+          P(\up,\dn \mid \fc) \approx
+            \frac{\card{\Gset(\up,\fc)}}{\card{\Gset_{r1}(\fc)}}
+            \cdot
+            \frac{\card{\Gset(\fc,\dn)}}{\card{\Gset_{r1}(\fc)}},
+        \]
+        with joint support estimated by the genome-set intersection.
+  \item[Tier 5 — \code{unseen}.] Otherwise $P = 0$.
+\end{description}
+
+The tiers form a strict precedence (most specific first). The same data
+structures are later read in two directions: forward (estimator / conformity)
+and inverted (imputation).
+
+\section{Conformity scoring}
+\label{sec:conformity}
+
+\subsection{Per-window log-probability}
+
+For a query window $w$ the scorer looks up $\bigl(P(w),\,\text{tier}\bigr)$ via
+the hierarchy above and forms a floored log-probability
+\[
+  \ell(w) = \max\bigl(\log P(w),\, \ell_{\min}\bigr), \qquad
+  \ell_{\min} = -20,
+\]
+with $\ell(w)=\ell_{\min}$ when $P(w)=0$ (unseen). Higher $\ell$ means a more
+predictable, corpus-typical neighbourhood.
+
+\subsection{Empirical null and \texorpdfstring{$z$}{z}-score}
+
+Because the typical magnitude of $\ell$ varies strongly by center function, raw
+log-probabilities are not comparable across genes. We therefore standardise
+against a per-function empirical null fitted on the training windows. Scoring
+every training window with $P>0$ yields a collection of log-probabilities; from
+these we estimate a per-center mean/standard deviation $(\mu_\fc,\sigma_\fc)$
+(requiring at least $5$ samples) and a global $(\mu_g,\sigma_g)$. Unseen windows
+are excluded from the null so that $z$ measures deviation among \emph{seen}
+neighbourhoods.
+
+The conformity $z$-score of window $w$ with center $\fc$ is
+\[
+  z(w) = \frac{\ell(w) - \mu_\fc}{\sigma_\fc},
+  \qquad
+  \sigma_\fc \leftarrow \max\bigl(\sigma_\fc,\, 0.1\,\sigma_g\bigr),
+\]
+falling back to $(\mu_g,\sigma_g)$ when no per-center null exists. The standard
+deviation is floored at $10\%$ of the global value to prevent blow-up for
+centers with near-constant training log-probabilities. By construction
+$z \gg 0$ marks an unusually conserved (predictable) neighbourhood and
+$z \ll 0$ an anomalous one.
+
+\subsection{Per-gene aggregation and labels}
+
+A gene may be the center of several windows (triples and quintuples). For gene
+$g$ we collect all its window scores and report the best $z$-score, the mean
+$z$-score, and the highest-evidence tier (ordered
+\code{r2\_conditional} $>$ \code{r2\_marginal} $>$ \code{r1\_joint} $>$
+\code{r1\_independent} $>$ \code{unseen}). The categorical label is
+\[
+  \text{label}(g) =
+  \begin{cases}
+    \text{High}     & z_{\max} \ge 0,\\
+    \text{Medium}   & -1.5 \le z_{\max} < 0,\\
+    \text{Low}      & z_{\max} < -1.5 \ \text{or all windows unseen},\\
+    \text{Unscored} & g \text{ has no qualifying window.}
+  \end{cases}
+\]
+Genes at contig edges or surrounded by unannotated neighbours are
+\code{Unscored}. (Consecutive anomalous windows can additionally be grouped into
+``hotspots'', used for genome-level diagnostics but not for per-gene
+re-annotation.)
+
+\section{Function imputation}
+\label{sec:imputation}
+
+Re-annotation inverts the estimator. By Bayes' theorem, and because the
+estimator's counts are genome-deduplicated, the prior $P(\fc)$ cancels:
+\[
+  P(\fc \mid \up,\dn)
+    \;\propto\; P(\up,\dn \mid \fc)\,P(\fc)
+    \;=\; \frac{\operatorname{count}(\up,\fc,\dn)}{N},
+\]
+so the posterior over center functions given a fixed context is simply
+\[
+  P(\fc \mid \up,\dn)
+    = \frac{\operatorname{count}(\up,\fc,\dn)}
+           {\sum_{\fc'} \operatorname{count}(\up,\fc',\dn)} .
+\]
+Operationally, the imputer pre-computes inverted indices mapping a context key
+to its candidate centers and their genome counts, and normalises within the
+context. The context tiers mirror the estimator: the full radius-2 context
+$(F_1,\up,\dn,F_2)$ (\code{r2\_conditional}); the immediate pair $(\up,\dn)$
+from quintuples (\code{r2\_marginal}); the exact pair from triples
+(\code{r1\_joint}); and one-sided marginals when only one neighbour is known.
+A query resolves at the most specific tier whose summed support meets $\tau_2$
+(for radius-2) or is non-empty (radius-1); otherwise it is \code{unseen}.
+
+For each gene we run the imputer on its single highest-evidence window (highest
+tier, then highest $z$-score) and obtain a ranked posterior over candidate
+center functions. From this we read off:
+\begin{itemize}[noitemsep]
+  \item the rank and posterior of the \emph{current} annotation, $p_{\text{cur}}$;
+  \item the top \emph{informative} alternative $A$ --- the highest-posterior
+        candidate that differs from the current annotation and is not an
+        uninformative label (\code{none}, \code{hypothetical protein}, \dots),
+        with posterior $p_{\text{alt}}$.
+\end{itemize}
+
+\section{Promiscuity-gated re-annotation}
+\label{sec:gate}
+
+\subsection{The over-prediction problem}
+
+A naive flag marks a gene for re-annotation whenever an informative alternative
+exists \emph{and} either the current annotation is uninformative or the model
+ranks something above it. For annotated genes this carries a real bar (the model
+must rank an alternative first). For uninformative genes, however, it fires
+whenever \emph{any} informative candidate tops the posterior --- regardless of
+how small that posterior is. On the test genome
+(\code{RS\_GCF\_003633835.1}) this flags $286$ hypothetical/\code{none} genes,
+with a median alternative posterior of only $\approx 0.05$: these are not
+predictions but the leading candidate of a near-flat distribution. The flagged
+alternatives are dominated by a handful of \emph{promiscuous hub} functions that
+co-occur with almost everything (e.g.\ mobile-element proteins, broad
+transporter and regulator families), which win the posterior by marginal mass
+rather than by specific neighbourhood evidence.
+
+\subsection{Promiscuity}
+
+We quantify hubness directly from the imputer's inverted radius-2 indices. For a
+function $F$ let $\rho(F)$ be the number of distinct radius-2 context keys (both
+the immediate-pair and full-context tables) in which $F$ appears as a candidate
+center:
+\[
+  \rho(F) = \Bigl\lvert \{\, k : F \in \text{candidates}(k) \,\} \Bigr\rvert .
+\]
+Large $\rho(F)$ identifies context-free hubs. (This is a deliberately frequency-
+sensitive degree; a frequency-normalised variant $\rho(F)/\card{\Gset_{r2}(F)}$
+is also available for diagnostics.) Empirically the top of the $\rho$ ranking is
+\code{none}, \code{hypothetical protein}, and then specific hubs such as
+\code{BUG/TctC family periplasmic protein} and \code{Mobile element protein}.
+
+\subsection{The gate}
+
+The re-annotation flag is graded into three states by the rule $g(\cdot)$ below,
+with thresholds $\theta_p$ (posterior floor), $\theta_m$ (margin over the
+current annotation), and $\theta_\rho$ (promiscuity ceiling):
+\[
+  g =
+  \begin{cases}
+    \varnothing & \text{if } A \text{ undefined, or the model does not}\\[-2pt]
+                & \text{prefer an alternative to the current annotation,}\\[2pt]
+    \varnothing & \text{if } p_{\text{alt}} < \theta_p,\\[2pt]
+    \varnothing & \text{if } p_{\text{alt}} - p_{\text{cur}} < \theta_m,\\[2pt]
+    \texttt{WEAK} & \text{if } \rho(A) > \theta_\rho,\\[2pt]
+    \texttt{YES}  & \text{otherwise.}
+  \end{cases}
+\]
+``The model prefers an alternative'' means the current annotation is
+uninformative, is not a candidate at all, or is ranked below first. A suggestion
+must therefore clear an absolute posterior floor \emph{and} beat the current
+annotation by a margin; a suggestion that clears those bars but names a
+promiscuous hub is retained as \code{WEAK} (surfaced for inspection) rather than
+treated as a confident \code{YES}. The same gate is applied uniformly to
+annotated and uninformative genes.
+
+\paragraph{Default thresholds.} We use
+$\theta_p = 0.30$, $\theta_m = 0.10$, and $\theta_\rho = 100$,
+selected on the test genome (\S\ref{sec:results}). They are exposed as
+parameters so they can be re-tuned per corpus.
+
+\section{Outputs}
+
+For each genome the pipeline emits a per-gene TSV (function, window count,
+best/mean $z$-score, best tier, label, current rank and posterior, the
+alternative function and its posterior, the imputation tier, and the gate state
+$g \in \{\texttt{YES},\texttt{WEAK},\varnothing\}$), and two IGV-ready BED
+tracks: a neighbourhood track coloured by label
+(High/Medium/Low/Unscored), and an imputation track containing the re-annotation
+suggestions. In the imputation track \code{YES} suggestions are drawn in orange
+and \code{WEAK} suggestions in gold (marked with a \code{[WEAK]} name prefix),
+so hub-dominated calls are visible but visually distinct from confident ones.
+
+\section{Validation}
+\label{sec:results}
+
+On the test genome \code{RS\_GCF\_003633835.1} ($2{,}570$ resolved genes), the
+ungated flag marks $430$ genes, of which $286$ are uninformative (hypothetical /
+\code{none}). The alternative posteriors on those $286$ are heavily skewed
+toward zero (median $0.049$; only $61$ exceed $0.30$). Table~\ref{tab:sweep}
+shows the effect of the posterior floor; at the default thresholds the $286$
+collapse to $33$ confident \code{YES} calls plus $3$ \code{WEAK}, dropping
+$250$. Across the whole genome the gate yields $80$ \code{YES} and $12$
+\code{WEAK} suggestions in total. The surviving \code{YES} calls are specific
+enzymes with high posterior and low promiscuity (e.g.\ DNA ligase III homolog,
+amidase \emph{amiC}, CDP-diacylglycerol--serine $O$-phosphatidyltransferase),
+whereas the \code{WEAK} tier captures exactly the hubs
+(\code{BUG/TctC}, short-chain dehydrogenase/reductase, LysR-family regulator).
+
+\begin{table}[h]
+  \centering
+  \begin{tabular}{cccc}
+    \toprule
+    $\theta_p$ & \code{YES} & \code{WEAK} & dropped \\
+    \midrule
+    $0.20$ & $52$ & $5$  & $229$ \\
+    $0.30$ & $33$ & $3$  & $250$ \\
+    $0.40$ & $24$ & $2$  & $260$ \\
+    $0.50$ & $19$ & $2$  & $265$ \\
+    \bottomrule
+  \end{tabular}
+  \caption{Posterior-floor sweep on the $286$ ungated hypothetical flags
+  (test genome; $\theta_m=0.10$, $\theta_\rho=100$). Counts are illustrative of
+  the gate's selectivity; the default operating point is $\theta_p=0.30$.}
+  \label{tab:sweep}
+\end{table}
+
+\paragraph{Why gate at scoring time rather than filter the corpus.}
+An alternative we evaluated removes unknown-dominated windows from the training
+corpus before estimation. This suppresses some noise but does not address hub
+dominance (the same hubs still win imputation) and discards legitimate
+conditional evidence: a representative integrase dropped from
+\code{r2\_conditional} ($z=3.95$, rank $7$) to \code{r2\_marginal} ($z=2.18$,
+rank $116$). Gating at imputation time keeps the full estimator and confines the
+intervention to a small set of tunable, reversible thresholds.
+
+\section{Protein-family tokenization: an ablation}
+\label{sec:ablation}
+
+\subsection{Motivation}
+
+Every stage above treats a gene's RAST functional label as an atomic token.
+This caps the method's reach at the annotated fraction of the genome: a window
+is dropped whenever any of its genes is uninformative (\S\ref{sec:windows}), so
+genes labelled \code{hypothetical protein} or \code{none} can neither be scored
+as centers nor serve as conditioning context. In our corpus $26.7\%$ of
+$453{,}482$ proteins carry such a label. We therefore ask whether an orthogonal
+annotation layer --- InterProScan protein-family assignments --- can supply
+tokens where RAST is silent, and we measure the effect by ablation.
+
+InterProScan (member databases Hamap, NCBIfam, Pfam, PIRSF) was run on every
+protein in the corpus, keyed by a sequence hash that joins directly to the RAST
+table. A protein receives an InterPro family token only when at least one
+signature carries an \code{IPR} accession; $378{,}189$ proteins do, including
+$\approx 51\%$ of the RAST-uninformative ones (the remainder have no signature
+at all and stay unknown). Because InterProScan emits several overlapping
+signatures per protein, we reduce each protein to a single \emph{representative
+family}: among its \code{IPR}-bearing signatures we prefer full-length family
+models (Hamap, PIRSF, NCBIfam) over domain models (Pfam), breaking ties by the
+fraction of the protein the signature spans. The full ordered domain
+architecture is retained as a secondary key but is not used in this ablation.
+
+\subsection{Tokenization schemes}
+
+We compare three ways of assigning a token $\tau(\cdot)$ to each gene; all other
+pipeline stages are unchanged. A token of $\varnothing$ marks the gene as
+unknown, so any window containing it is dropped exactly as before.
+\begin{description}[noitemsep]
+  \item[\textsc{rast}] (baseline) $\tau$ is the RAST string, or $\varnothing$ if
+        the label is uninformative.
+  \item[\textsc{ipr}] $\tau$ is the representative InterPro family, or
+        $\varnothing$ if the protein has none.
+  \item[\textsc{hybrid}] $\tau$ is the RAST string where informative, otherwise
+        the representative InterPro family, otherwise $\varnothing$. The
+        vocabulary deliberately mixes namespaces: specific genes keep their
+        RAST label and EC-actionable meaning, while RAST-hypothetical genes fall
+        back to a family identity.
+\end{description}
+The \textsc{hybrid} scheme is the back-off of interest: it never loses
+specificity where RAST has it, and recovers a token only where RAST does not.
+
+\subsection{Evaluation protocol}
+
+We use leave-one-genome-out masked-center recall on the same held-out genome as
+\S\ref{sec:results}, \code{RS\_GCF\_003633835.1}. For each scheme we rebuild the
+estimator on the remaining $N-1=179$ genomes, then slide radius-2 windows over
+the held-out genome, \emph{mask} the center $\fc$, and query
+$P(\fc\mid\up,\dn,F_1,F_2)$ via the imputer (\S\ref{sec:imputation}). A window is
+\emph{testable} under a scheme only when its center and both immediate neighbours
+carry tokens, so the schemes are scored on different, overlapping window sets ---
+which is precisely the quantity of interest: \textsc{ipr} and \textsc{hybrid}
+make testable a set of centers that \textsc{rast} cannot. We report, over
+testable windows, the fraction resolved (non-\code{unseen}) and recall@$k$, the
+fraction of resolved windows whose true center ranks within the top $k$. We
+additionally isolate the \emph{recovered} stratum: windows whose center is
+RAST-uninformative, i.e.\ genes scoreable only because of the family token.
+
+\subsection{Results}
+
+Table~\ref{tab:ablation} summarises the ablation. The dominant effect is on
+\emph{coverage}: \textsc{hybrid} makes $1{,}021$ centers testable against the
+baseline's $652$ ($+57\%$), of which $115$ are RAST-hypothetical genes recovered
+at recall@$1=0.90$ --- genes the baseline labels \code{Unscored} by construction.
+The cost in top-$1$ recall is small ($0.988 \to 0.971$) and reflects the harder,
+less conserved genes the family tokens bring into scope. Within this single
+genus the back-off hierarchy almost always resolves: the unseen rate is
+$\approx 0$ for all three schemes, so the family layer's contribution here is
+added coverage rather than reduced \code{unseen}. \textsc{hybrid} dominates
+\textsc{ipr}-only on coverage while preserving the specific RAST vocabulary on
+the annotated core, and is the recommended configuration. Recovered calls are
+biologically coherent: e.g.\ a hypothetical gene flanked by an ECF-type sigma
+factor and a ferrichrome-iron receptor is imputed as a Fe(\textsc{ii})-dicitrate
+transmembrane sensor (posterior $1.00$, \code{r2\_conditional}).
+
+\begin{table}[h]
+  \centering
+  \begin{tabular}{lccccc}
+    \toprule
+    scheme & testable & R@1 & R@3 & recovered & recovered R@1 \\
+    \midrule
+    \textsc{rast}   & $652$           & $0.988$ & $0.998$ & $0$   & --- \\
+    \textsc{ipr}    & $926\ (+42\%)$  & $0.972$ & $0.985$ & $107$ & $0.944$ \\
+    \textsc{hybrid} & $1{,}021\ (+57\%)$ & $0.971$ & $0.985$ & $115$ & $0.904$ \\
+    \bottomrule
+  \end{tabular}
+  \caption{Tokenization ablation on the held-out genome
+  \code{RS\_GCF\_003633835.1} (leave-one-genome-out; masked-center recall over
+  radius-2 windows, $\tau_2=5$, $\tau_1=2$). \emph{testable} is the number of
+  windows whose center and both neighbours carry tokens; \emph{recovered} counts
+  testable windows whose center is RAST-uninformative. The unseen rate is
+  $\approx 0$ for all schemes. Per-scheme recall is measured on each scheme's own
+  testable set.}
+  \label{tab:ablation}
+\end{table}
+
+\paragraph{Caveat.} Leave-one-genome-out within a single genus is a favourable
+regime --- the near-zero unseen rate reflects strong intra-genus synteny --- so
+the recall figures are optimistic for cross-genus transfer. The coverage gain,
+which derives from per-protein family assignment rather than from corpus
+redundancy, should be at least as large on more diverse corpora.
+
+\end{document}

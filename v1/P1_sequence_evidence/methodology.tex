@@ -1,0 +1,236 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\prot}{g}
+\newcommand{\fc}{F}
+\newcommand{\fz}{F_0}
+\newcommand{\evid}{E}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\llr}{\operatorname{LLR}}
+\newcommand{\Ent}{\mathcal{H}}
+
+\title{Sequence-Level Evidence for Probabilistic Protein Re-annotation:\\
+Methodology (P1)}
+\author{Inner Loop --- \textit{Acidovorax} target evaluation}
+\date{2026-06-24}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We formalise the sequence-level evidence used by the Inner Loop to re-evaluate the
+functional annotation of a target genome. Annotation is treated not as a fact to be
+trusted but as one of several \emph{fallible evidence channels}, each with a calibrated
+reliability. We define a per-protein hypothesis contest in which a RAST call is tested
+against alternatives drawn from a curation-derived trust table and from protein clusters.
+Three sequence-level quantities are distinguished and given distinct roles: an
+\emph{annotation-confidence} signal (the strength of a RAST hit relative to its global
+population), a \emph{family} signal (entropy-gated propagation from clustered curated
+anchors), and a \emph{trust} prior. We show, and the methodology depends on, the fact that
+confidence is orthogonal to correctness: a strong hit may be a strongly propagated error.
+\end{abstract}
+
+\section{Evidence framework and the no-ground-truth principle}
+
+Following the unified model of the project, the target of inference is the posterior over
+functions for a protein $\prot$ given all evidence,
+\[
+  P(\fc \mid \prot, \evid)
+  \;\propto\;
+  P(\fc)\prod_{k} P(E_k \mid \fc)^{\,w_k},
+  \qquad
+  \evid = \{E_S, E_G, E_T, E_N, E_P, \dots\},
+\]
+where each channel $E_k$ contributes a likelihood raised to a learned reliability weight
+$w_k \in [0,\infty)$. No channel is privileged as ground truth. In particular the manual
+curation (Fitness Browser / RB-TnSeq reannotations) is a strong but fallible
+phenotype-grounded channel: it has high prior reliability yet is subject to
+condition-specificity, polar and redundancy effects, curator error, and genuine enzyme
+promiscuity. Consequently any comparison against curation is interpreted as
+\emph{cross-channel agreement}, and a disagreement is triaged three ways---the channel is
+wrong, the curation is wrong, or the protein is context-dependent---never automatically
+charged to the model.
+
+\section{Notation}
+
+Let $\prot$ be a target protein with RAST-assigned function $\fz$ and weighted hit count
+$w_0(\prot)\in\mathbb{R}_{\ge 0}$. For a function $\fc$ let $\mathcal{D}_\fc$ denote the
+empirical distribution of weighted hit counts over all GTDB proteins annotated $\fc$
+($\approx 2.5\times 10^8$ proteins). Let $\mathcal{C}_\ell(\prot)$ denote the cluster
+containing $\prot$ at sequence-identity resolution $\ell\in\{0.90,0.50,0.30\}$. Let
+$\kappa(\prot)$ be the curated function of $\prot$ when it exists (held out, never used as
+evidence for $\prot$ itself).
+
+\section{S-channel: annotation confidence}
+
+\subsection{Definition}
+The sequence-confidence of the existing annotation is the empirical CDF position of
+$\prot$ within the population of its own assigned function,
+\[
+  q(\prot)
+  \;=\;
+  \widehat{F}_{\mathcal{D}_{\fz}}\!\big(w_0(\prot)\big)
+  \;=\;
+  \frac{\big|\{x\in \mathcal{D}_{\fz}: x \le w_0(\prot)\}\big|}{|\mathcal{D}_{\fz}|}.
+\]
+A value $q(\prot)\to 1$ means $\prot$ is a strong, typical member of $\fz$; $q(\prot)\to 0$
+means $\prot$ lies in the lower tail (a weak hit). Estimates are used only when the global
+support is sufficient, $|\mathcal{D}_{\fz}|\ge \tau$ (we take $\tau=30$).
+
+\subsection{Interpretation: confidence is orthogonal to correctness}
+$q$ measures \emph{typicality of $\prot$ under the assigned label}, not the correctness of
+that label. Formally, if $\fz$ is a systematically mis-mapped label, a protein that truly
+belongs to the mislabelled group still satisfies $w_0(\prot)\sim \mathcal{D}_{\fz}$ and
+hence $q(\prot)$ may be large. Empirically, on the curated subset the discrimination of
+correctness by low $q$ is
+\[
+  \operatorname{AUC}\big(\,1-q \;\Rightarrow\; \text{RAST incorrect}\,\big)\approx 0.40,
+\]
+i.e.\ indistinguishable from (indeed slightly below) chance. This is the intended behaviour:
+$q$ is the strength of the $\fz$ hypothesis, the term $P(E_S\mid \fz)$, and \emph{must not}
+be used as a standalone error detector.
+
+\section{G-channel: family evidence by entropy-gated anchor propagation}
+
+\subsection{Multi-resolution clustering}
+Sequences (180-genome corpus $\cup$ target $\cup$ curated reannotations) are clustered with
+MMseqs2 at three identity thresholds $\ell\in\{0.90,0.50,0.30\}$ under bidirectional
+coverage $c=0.8$. The single permissive clustering ($\ell=0$) yields superfamily-level
+groups in which substrate-specific paralogues mix; the ladder restores resolution
+($\ell=0.90$ gives $92.8\%$ functionally pure multi-member clusters).
+
+\subsection{Cluster function entropy}
+For a cluster $C$ with informative-member function frequencies $p(\fc\mid C)$,
+\[
+  \Ent(C) \;=\; -\sum_{\fc} p(\fc\mid C)\,\log_2 p(\fc\mid C).
+\]
+$\Ent(C)=0$ iff the cluster is functionally pure. $\Ent$ is the gate that distinguishes
+ortholog-coherent clusters (reliable transfer) from heterogeneous ones.
+
+\subsection{Anchor propagation}
+Let $A(C)$ be the set of curated functions carried by curated members of $C$, excluding
+$\prot$ itself (no self-evidence). For a target protein $\prot$ we select the tightest level
+$\ell^\star$ whose cluster contains a non-self anchor, and treat the anchor evidence as
+admissible only when the cluster is coherent and the anchors agree,
+\[
+  \text{admissible}(\prot)
+  \;=\;
+  \big[\,\Ent\big(\mathcal{C}_{\ell^\star}(\prot)\big)\le \theta_{\Ent}\,\big]
+  \;\wedge\;
+  \big[\,\text{EC}(A)\ \text{consistent}\,\big],
+  \qquad \theta_{\Ent}=0.5\ \text{bits}.
+\]
+The family likelihood is the cluster profile $P(\fc\mid C)$; the admissible anchor set
+$A(C)$ supplies competing candidates for the contest.
+
+\section{T-channel: trust prior}
+
+A curation-derived table maps RAST roles to a trust state: \emph{trusted}, \emph{untrusted}
+with a directed alternative $\fz\!\to\!\fc'$, or \emph{unknown}. This enters as a prior shift
+on $P(\fc)$ only; it lowers confidence in an untrusted $\fz$ but \emph{cannot by itself}
+overturn a specific call.
+
+\section{Hypothesis contest and decision classes}
+
+\subsection{Candidates and score}
+For $\prot$ the candidate set is
+\[
+  \mathcal{F}(\prot)=\{\fz\}\cup \mathrm{alt}_T(\fz)\cup A\big(\mathcal{C}_{\ell^\star}(\prot)\big)\cup \mathrm{maj}\big(\mathcal{C}_{\ell^\star}(\prot)\big).
+\]
+Each alternative $\fc_1$ is scored against $\fz$ by a weighted log-likelihood-ratio over
+channels,
+\[
+  \llr(\fc_1\!:\!\fz \mid \prot)
+  \;=\;
+  \sum_{k\in\{S,G,T,(N,P)\}} w_k\,\log\frac{P(E_k\mid \fc_1)}{P(E_k\mid \fz)} .
+\]
+Crucially $S$ contributes the \emph{confidence} of $\fz$ (the denominator strength), while
+$G,N,P$ contribute \emph{independent opinions}; a flip therefore cannot be driven by $S$ or
+$T$ alone.
+
+\subsection{Decision matrix}
+Writing the existing-annotation confidence as $q(\prot)$ and the net independent evidence as
+agreement vs.\ contradiction, the decision classes are
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+ & indep.\ agrees & indep.\ contradicts \\
+\midrule
+strong hit ($q$ high) & \textsc{confirm} & \textsc{contest} (``confidently wrong'') \\
+weak hit ($q$ low)    & retain (low conf.) & \textsc{contest} (easy) + review \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+with \textsc{novel} reserved for $\fz$ uninformative and an admissible anchor present. The
+upper-right cell---a strongly supported annotation contradicted by independent evidence---is
+the propagated-outdated-annotation discovery, visible only because $S$ reports confidence
+faithfully.
+
+\section{Belief as a subjective-logic opinion}
+
+A scalar posterior cannot distinguish \emph{conflicting} evidence from \emph{absent} evidence
+($P=0.5$ is ambiguous). We therefore represent each belief as a subjective-logic opinion about
+the current call $\fz$,
+\[
+  \omega=(b,d,u,a),\quad b+d+u=1,\qquad
+  b=\tfrac{r}{r+s+W},\;\; d=\tfrac{s}{r+s+W},\;\; u=\tfrac{W}{r+s+W},
+\]
+with support $r$, contradiction $s$ (weighted channel votes), non-informative prior weight $W=2$,
+base rate $a$, and projected probability $b+a\,u$. The decision classes above are the dominant
+regions of $\omega$: $b\!\to$\textsc{confirm},
+$d\!\to$\textsc{contest}, $u\!\to$\textsc{weak}, plus \textsc{novel}. Each belief carries an
+\emph{evidence chain} (provenance to the contributing channels); the full per-feature derivation
+is a typed \emph{evidence DAG} (source/transform/channel/fusion/decision nodes; signed
+corroborate/contradict/undercut edges, guards modelled as edge-undercutters) that reproduces the
+fusion exactly and serves as the human-reviewable audit trail.
+
+\section{Promiscuity and substrate resolution}
+
+In promiscuous superfamilies EC numbers do not map onto sequence clusters, so a \textsc{contest}
+may be a substrate ambiguity rather than a misannotation. \textbf{EC-prefix collapse:} reduce the
+candidate ECs (RAST $\cup$ KOFAM $\cup$ cluster anchors $\cup$ neighbour) to $3$-level reaction
+classes; one class $\Rightarrow$ substrate ambiguity, $\ge2 \Rightarrow$ reaction-class conflict.
+\textbf{InterPro specificity:} a function-specific signature (NCBIfam/HAMAP/PIRSF) is
+substrate-level evidence, a generic Pfam family gives only the reaction class and flags
+promiscuity when the family carries many ECs. \textbf{Direct fitness resolves the substrate}
+homology cannot: the RB-TnSeq condition a gene is required for selects among the candidate
+substrates (Leu/Ile $\Rightarrow$ EC 2.6.1.42). The \emph{collapse policy} for flagged cases:
+high confidence at the reaction class (EC-3), substrate held uncertain and deferred to fitness ---
+the $P(R\mid\evid)$ direction. Function can even be \emph{convergent} (same EC, different fold),
+in which case no homology/profile method can resolve it and fitness is the only recourse.
+
+\section{Validation as cross-channel agreement}
+
+Channels are assessed by mutual agreement on the held-out curated set, not by conformity to
+it. For the G-channel against curation: $84\%$ coverage of the $62$ \textit{Acidovorax}
+genes; among clean (entropy-gated, EC-comparable) cases $19/20$ agree with curation with no
+contradictions, and the channel recovers errors that $S$ rates as strong. Agreement of this
+kind raises confidence in \emph{both} channels; the residual disagreements are retained as
+discovery candidates, to be resolved by the full-evidence consensus rather than discarded.
+
+\section{Calibration considerations}
+
+Curated labels reach only $\sim\!8\%$ of target features and $\sim\!21\%$ of corpus EC
+numbers (median two labels per EC), so per-function calibration is infeasible. Reliability
+is therefore estimated \emph{pooled per method}, augmented by corpus-internal family purity,
+with conformal abstention for the unsupported tail. Evaluation organisms are excluded from
+any threshold fitting.
+
+\section{Summary}
+
+Sequence evidence is decomposed into a confidence axis ($S$), an independent family
+discriminator ($G$), and a trust prior ($T$), combined in a per-protein contest whose flips
+require independent corroboration. The framework treats every source---including curation---as
+fallible evidence with a calibrated weight, and is designed to be extended by neighbourhood,
+co-occurrence, metabolic-model and phenotype channels toward a self-consistent posterior
+$P(\fc\mid \prot,\evid)$.
+
+\end{document}

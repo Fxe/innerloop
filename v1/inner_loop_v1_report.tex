@@ -1,0 +1,576 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+
+\newcommand{\prot}{g}
+\newcommand{\fc}{F}
+\newcommand{\fz}{F_0}
+\newcommand{\evid}{E}
+\newcommand{\up}{X}
+\newcommand{\dn}{Y}
+\newcommand{\Gset}{\mathcal{G}}
+\newcommand{\card}[1]{\lvert #1 \rvert}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\llr}{\operatorname{LLR}}
+
+\title{The Inner Loop: A Multi-Evidence Probabilistic Framework for\\
+Autonomous Protein Re-annotation\\[4pt]
+\large v1 --- Integrated Methodology, Results, and Open Problems}
+\author{Inner Loop project --- \textit{Acidovorax} target evaluation}
+\date{2026-06-24}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present version~1 of the \emph{Inner Loop}, a framework that re-annotates protein
+function by treating every annotation source as fallible evidence and inferring a
+self-consistent posterior $P(\fc \mid \prot, \evid)$ over all available evidence. Rather
+than trusting any single method---including expert manual curation---v1 runs a per-protein
+\emph{hypothesis contest} across independent-leaning evidence channels: sequence-hit
+strength, protein-family clustering, genomic neighbourhood, cross-method profile annotation
+(KOFAM), and phenotype --- the latter from \emph{direct RB-TnSeq gene fitness} (primary) and
+genome-scale-model consistency (secondary). Channels are combined with correlation-aware
+reliability weights into a \emph{subjective-logic belief} (belief/disbelief/uncertainty) whose
+regions are the decisions (\textsc{confirm}, \textsc{weak}, \textsc{contest}, \textsc{novel}),
+with a per-feature \emph{evidence DAG} as the audit trail. On a target genome with experimentally
+curated reannotations (\textit{Acidovorax} sp.\ GW101-3H11, the LBNL Fitness Browser strain)
+the framework achieves $3/3$ \textsc{contest} precision and $20/25$ ($80\%$) \textsc{confirm}
+agreement with curation; the GSM layer recovers six reannotations the sequence channels miss; and
+direct fitness gives a near-direct functional readout ($85\%$ match to curated substrate for
+catabolic genes). We further show that EC numbers do not map onto sequence in promiscuous
+superfamilies --- $69\%$ of EC-comparable contests are substrate ambiguities within one reaction
+class, and function can be convergent (same EC, different fold) --- and that direct fitness is the
+channel that resolves the substrate homology cannot. We document the methodology, the empirical
+results, and a frank account of the statistical, methodological, and engineering concerns that
+bound the conclusions.
+\end{abstract}
+
+\tableofcontents
+
+\section{Introduction and motivation}
+
+Microbial protein function annotation is dominated by sequence-similarity transfer, which
+propagates errors: an outdated or mis-mapped label is copied across homologues and acquires
+unwarranted confidence. The Inner Loop reframes annotation as posterior inference,
+\[
+  P(\fc \mid \prot, \evid)\;\propto\;P(\fc)\prod_{k} P(E_k \mid \fc)^{\,w_k},
+  \qquad
+  \evid = \{E_S, E_G, E_N, E_P, E_{\mathrm{KO}}, E_T, \dots\},
+\]
+where each channel $E_k$ contributes a likelihood raised to a learned reliability weight
+$w_k$. The long-term goal (the ``loop'') is self-consistent: function assignments and the
+biological statistics used to score them are jointly refined, and the system ultimately
+predicts \emph{reactions} $P(R\mid\evid)$ rather than functions, because reactions are more
+fluid than functional labels (substrate promiscuity, microenvironment, point mutations).
+
+\paragraph{v1 scope.} This report covers a single computational pass (no experimental outer
+loop) on one target genome, predicting $P(\fc\mid\prot,\evid)$. It builds and fuses five
+evidence channels and validates them against experimentally-grounded curation.
+
+\section{Evidence philosophy: no ground truth}
+\label{sec:philosophy}
+
+The governing principle is that \textbf{no source is ground truth}---not the automated
+annotators, not the protein clusters, and not the manual curation. The Fitness Browser
+reannotations are a \emph{strong but fallible} channel: experimentally grounded (RB-TnSeq
+mutant fitness) yet subject to condition-specificity, polar/redundancy effects, curator error,
+and genuine enzyme promiscuity. Three consequences govern the whole design.
+\begin{enumerate}[noitemsep]
+  \item ``Validation against curation'' is \emph{cross-channel agreement}, not conformity to
+        truth; agreement raises confidence in \emph{both} channels.
+  \item A channel disagreeing with curation is triaged three ways---the channel is wrong, the
+        curation is wrong, or the protein is context-dependent (promiscuity)---never
+        automatically charged to the model.
+  \item Every channel carries a reliability weight; the posterior is their consensus, and
+        disagreement among strong channels is the \emph{discovery frontier}, not noise.
+\end{enumerate}
+
+\section{Integrated methodology}
+
+\subsection{Notation and the hypothesis contest}
+
+Let $\prot$ be a target protein with RAST-assigned function $\fz$. For each protein we form a
+candidate set
+\[
+  \mathcal{F}(\prot)=\{\fz\}\cup\{\text{KOFAM EC}\}\cup\{\text{cluster anchor}\}
+                     \cup\{\text{neighbourhood imputation}\}\cup\{\text{trust alternative}\},
+\]
+and score every alternative against $\fz$ by a weighted sum of per-channel
+\emph{genuine contradiction} votes,
+\[
+  \mathrm{contradiction}(\prot)=\sum_{k} w_k\,[\,\text{channel }k\text{ genuinely contradicts }\fz\,].
+\]
+A contradiction is \emph{genuine} only if the alternative's EC differs from $\fz$'s
+\textbf{and} the function names diverge (Section~\ref{sec:nameguard}). Sequence-hit strength
+$S$ is treated as a confidence axis (a modulator), not a vote. The decision rule is in
+Section~\ref{sec:fusion}.
+
+\subsection{Data substrate}
+
+\begin{description}[noitemsep]
+  \item[Corpus] $180$ \textit{Acidovorax} GTDB genomes, $797{,}366$ features, $5{,}551$
+        informative RAST roles ($94$ labels classed uninformative; $74.7\%$ of features
+        informative; $84.4\%$ carry an InterPro architecture).
+  \item[Target] \textit{Acidovorax} 3H11, $4{,}964$ proteins / $2{,}559$ RAST roles, with
+        RAST \code{weighted\_hit\_count} and per-protein KOFAM calls.
+  \item[GTDB] per-RAST-role and per-KO global score distributions ($\approx 2.5\times10^8$
+        proteins) used as empirical nulls for the strength channels.
+  \item[KEGG 109.1] $26{,}663$ KO records parsed to a KO$\to$EC table ($40\%$ enzymatic).
+  \item[Curation] LBNL Fitness Browser reannotations: $1{,}878$ genes across $41$ organisms,
+        $62$ for \textit{Acidovorax} 3H11; the EC parsed from the curated description is the
+        held-out gold.
+  \item[Metabolic] genome-scale models (template / all-reactions), growth across a
+        carbon-source media panel, and per-gene$\times$media source-conflict tables.
+\end{description}
+
+\subsection{Channel S --- sequence-hit strength (confidence axis)}
+\label{sec:S}
+
+For protein $\prot$ with RAST call $\fz$ and weighted hit count $w_0$, the strength is the
+empirical CDF position of $w_0$ within $\fz$'s global GTDB distribution $\mathcal{D}_{\fz}$,
+\[
+  q(\prot)=\widehat{F}_{\mathcal{D}_{\fz}}(w_0)
+          =\frac{\card{\{x\in\mathcal{D}_{\fz}:x\le w_0\}}}{\card{\mathcal{D}_{\fz}}},
+\]
+used only when $\card{\mathcal{D}_{\fz}}\ge 30$. Crucially, $q$ measures \emph{typicality of
+$\prot$ under the assigned label}, which is orthogonal to correctness: a systematically
+mis-mapped label still yields large $q$ for true members of the mislabelled group. $S$ is
+therefore the $P(E_S\mid\fz)$ confidence term and is never used as a standalone error
+detector; it is crossed with independent channels to expose ``confidently wrong'' cases.
+
+\subsection{Channel G --- protein-family clustering}
+\label{sec:G}
+
+Sequences (corpus $\cup$ target $\cup$ curated reannotations) are clustered with MMseqs2 at
+three identity thresholds, $\ell\in\{0.90,0.50,0.30\}$, under bidirectional coverage
+$c=0.8$. A single permissive ($\ell=0$) clustering yields superfamily-level groups that mix
+substrate-specific paralogues; the ladder restores resolution. For a cluster $C$ with
+informative-member function frequencies $p(\fc\mid C)$ we compute the entropy
+\[
+  \mathcal{H}(C)=-\sum_{\fc}p(\fc\mid C)\log_2 p(\fc\mid C),
+\]
+and let $A(C)$ be the curated functions carried by curated members of $C$, \emph{excluding}
+$\prot$ itself (no self-evidence). A target protein uses the tightest level $\ell^\star$ whose
+cluster contains a non-self anchor; the anchor is admissible only when the cluster is coherent
+and the anchors agree,
+\[
+  \text{admissible}(\prot)=\bigl[\mathcal{H}(\mathcal{C}_{\ell^\star}(\prot))\le\theta_{\mathcal H}\bigr]
+                            \wedge\bigl[\text{EC}(A)\text{ consistent}\bigr],\quad\theta_{\mathcal H}=0.5.
+\]
+
+\subsection{Channel N --- genomic neighbourhood}
+\label{sec:N}
+
+The neighbourhood channel summarises the corpus by a hierarchical estimator of
+$P(\up,\dn\mid\fc)$, the distribution of a centre gene's upstream/downstream neighbour
+functions, and inverts it to impute the centre.
+
+\paragraph{Estimator (back-off hierarchy).} With genome-deduplicated support $\Gset(\cdot)$
+and thresholds $\tau_2,\tau_1$:
+\[
+  P(\up,\dn\mid\fc,F_1,F_2)=\frac{\card{\Gset(F_1,\up,\fc,\dn,F_2)}}{\card{\Gset(\fc,F_1,F_2)}}
+  \;\;(\text{r2\_conditional}),\quad
+  P(\up,\dn\mid\fc)=\frac{\card{\Gset_{r2}(\up,\fc,\dn)}}{\card{\Gset_{r2}(\fc)}}\;\;(\text{r2\_marginal}),
+\]
+falling back to radius-1 joint, radius-1 independent, and \code{unseen}.
+
+\paragraph{Conformity.} A query window's floored log-probability $\ell(w)=\max(\log P(w),-20)$
+is standardised against a per-function empirical null $(\mu_\fc,\sigma_\fc)$,
+$z(w)=(\ell(w)-\mu_\fc)/\sigma_\fc$. Per gene we aggregate to $z_{\max}$ and a label
+(\textsc{high} $z\!\ge\!0$, \textsc{medium} $-1.5\!\le\!z\!<\!0$, \textsc{low} $z\!<\!-1.5$,
+\textsc{unscored}).
+
+\paragraph{Imputation.} Because counts are genome-deduplicated, the prior cancels and
+\[
+  P(\fc\mid\up,\dn)=\frac{\operatorname{count}(\up,\fc,\dn)}{\sum_{\fc'}\operatorname{count}(\up,\fc',\dn)} .
+\]
+A \emph{promiscuity gate} (posterior floor $\theta_p=0.30$, margin $\theta_m=0.10$,
+hub ceiling $\theta_\rho=100$) grades each imputed alternative into \code{YES}/\code{WEAK}/none,
+suppressing context-free hubs. The channel's contradiction signal is \code{better\_alt=YES}
+(a confident different imputation) or a \textsc{low} conformity label. The neighbourhood is
+\emph{independent of the target protein's own sequence}: it reads only neighbours' functions.
+
+\subsection{Channel KOFAM --- cross-method profile annotation}
+\label{sec:kofam}
+
+Each target protein's KOFAM KO call is mapped to EC via the KEGG-109.1 table and compared to
+$\fz$'s EC: \textsc{agree} (shared EC), \textsc{disagree} (disjoint), \textsc{silent} (no KO),
+or no-EC. A KOFAM strength quantile (CDF position within the KO's GTDB score distribution) is
+computed as for $S$. KOFAM is an HMM/profile method like RAST and is therefore
+\emph{correlated} with it; it receives a reduced weight (Section~\ref{sec:fusion}).
+
+\subsection{The name-divergence guard}
+\label{sec:nameguard}
+
+EC strings from different providers (RAST theSeed vs.\ KEGG) differ by version and granularity,
+so EC mismatch \emph{overcounts} functional disagreement. We therefore require, on every
+EC-based channel, that the function \emph{names} also diverge: with stop-word-filtered token
+sets $T(\cdot)$, a disagreement is genuine only if the Jaccard overlap
+$\card{T(a)\cap T(b)}/\card{T(a)\cup T(b)}<0.34$ for all candidate alternatives $b$.
+
+\subsection{Channel P --- phenotype (direct fitness, primary; GSM, secondary)}
+\label{sec:P}
+
+The phenotype channel has two layers. The \textbf{primary} layer is the \emph{direct} RB-TnSeq
+gene fitness (\code{fit\_logratios\_good}: $3{,}935$ genes $\times$ $145$ used conditions,
+normalised $\log_2$ ratio; negative $\Rightarrow$ the gene is \emph{required} for that condition).
+For each gene we extract \emph{specific phenotypes} by an approximation of the Fitness Browser
+rule (a condition counts if $|\text{fit}|>1$ and $|\text{fit}|>p_{95}(|\text{fit}|)+0.5$). For
+\emph{catabolic} genes the required condition \emph{is} the function: the compound the gene is
+needed for names its substrate / pathway input. This is an annotation-independent functional
+assay and the channel that resolves substrate (Section~\ref{sec:promisc}).
+
+The \textbf{secondary} layer is the genome-scale-model (GSM) consistency signal: a model built
+from each gene's annotation predicts gene-essentiality across a media panel, and
+\code{pheno\_rast\_wrong} flags genes whose RAST-derived model fails the observed essentiality
+where another source succeeds. It is one boolean vote per gene (not media-weighted; one reaction
+touches many media). It is model-mediated and demoted below the direct fitness signal.
+
+\paragraph{Independence caveat.} The curators' reannotations and the GSM conflict labels both
+\emph{derive from this same fitness experiment}. The experiment is the ground; curation and our
+channel are two interpretations of it, so their agreement is meaningful but not independent of the
+experiment.
+
+\subsection{Channel T --- role-trust prior}
+
+A curation-derived confusion table marks RAST roles whose curated EC differs from the RAST EC
+as untrusted, with a directed alternative. This enters as a prior shift only; it lowers
+confidence in an untrusted $\fz$ but cannot by itself overturn a call.
+
+\subsection{Fusion and decision classes}
+\label{sec:fusion}
+
+Weights encode the independence hierarchy established empirically:
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+channel & basis & weight \\
+\midrule
+G cluster (injects curation) & independent corrector & $1.0$ \\
+N neighbourhood              & independent of sequence & $1.0$ \\
+P phenotype/GSM              & independent, experimental & $1.0$ \\
+KOFAM                        & correlated with RAST (HMM) & $0.5$ \\
+T role-trust                 & prior only & $0.5$ \\
+N conformity-low             & weak anomaly & $0.5$ \\
+S strength                   & confidence modulator & --- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+With $\tau_{\mathrm{contest}}=1.0$, KOFAM or trust alone (each $0.5$) cannot flip a call; an
+independent channel must. Decisions:
+\begin{description}[noitemsep]
+  \item[\textsc{novel}] $\fz$ uninformative and an admissible (low-entropy) cluster anchor exists.
+  \item[\textsc{contest}] $\mathrm{contradiction}\ge\tau_{\mathrm{contest}}$; sub-tiered into
+        \emph{multi\_agree} ($\ge2$ independent channels agree on the alternative),
+        \emph{multi\_split} ($\ge2$, different alternatives), and \emph{single}.
+  \item[\textsc{confirm}] positive corroboration ($\mathrm{support}\ge1.0$), no genuine contradiction.
+  \item[\textsc{weak}] little evidence either way (silent KOFAM / no anchor / weak-unsupported $S$).
+\end{description}
+
+\subsection{Belief representation --- a subjective-logic opinion}
+\label{sec:belief}
+
+A belief is \emph{not} a scalar posterior: $P(\fz)=0.5$ cannot separate \emph{conflicting}
+evidence (\textsc{contest}) from \emph{absent} evidence (\textsc{weak}). We therefore represent
+each belief as a subjective-logic (Dempster--Shafer) opinion about the current call,
+\[
+  \omega = (b,\,d,\,u,\,a),\quad b+d+u=1,\qquad
+  b=\frac{r}{r+s+W},\ \ d=\frac{s}{r+s+W},\ \ u=\frac{W}{r+s+W},
+\]
+where $r=\mathrm{support}$, $s=\mathrm{contradiction}$ (the weighted channel votes), $W=2$ is a
+non-informative prior weight, $a$ a base rate, and the projected probability is $b+a\,u$. The
+four decision classes are exactly the dominant regions of $\omega$ ($b\!\to$\textsc{confirm},
+$d\!\to$\textsc{contest}, $u\!\to$\textsc{weak}, plus \textsc{novel}). Each belief carries an
+\textbf{evidence chain} (provenance to the named channels) and a priority that places
+manual-reannotation cases first. The full per-feature derivation is materialised as a typed
+\emph{evidence DAG} (source / transform / channel / fusion / decision nodes; signed
+corroborate/contradict/undercut edges), one JSON per feature, with guards modelled as
+edge-undercutters; the DAG reproduces the fusion exactly (self-consistency check) and is the
+human-reviewable audit trail.
+
+\subsection{Promiscuity handling and substrate resolution}
+\label{sec:promisc}
+
+EC numbers do not map cleanly onto sequence clusters in promiscuous superfamilies, so a
+\textsc{contest} can be a substrate ambiguity rather than a misannotation. We separate the two
+and route them differently.
+
+\paragraph{EC-prefix collapse.} For each protein, the candidate ECs in play (RAST $\cup$ KOFAM
+$\cup$ cluster anchors $\cup$ neighbour) are reduced to their $3$-level reaction classes. One
+class $\Rightarrow$ \emph{substrate ambiguity} (reaction class agreed; substrate uncertain);
+$\ge2$ classes $\Rightarrow$ \emph{reaction-class conflict} (a genuine cross-class reannotation).
+
+\paragraph{InterPro specificity.} From \code{protein\_ipr\_map.repr\_source}: a function-specific
+signature (NCBIfam/HAMAP/PIRSF) is substrate-level evidence; a generic family (Pfam) gives only
+the reaction class and \emph{flags promiscuity} when the family carries many ECs across the
+corpus (\code{family\_ec\_mult}). This resolves canonical members (NCBIfam ``BCAA aminotransferase
+I'') but, by construction, not divergent paralogs.
+
+\paragraph{Fitness as the substrate resolver.} For a substrate-ambiguity gene, the RB-TnSeq
+required condition selects among the candidate substrates: ``required for L-Isoleucine/L-Leucine''
+$\Rightarrow$ branched-chain (EC 2.6.1.42). A compound$\to$substrate map (with class expansion
+\emph{branched-chain}$\to$\{Leu,Ile,Val\}, \emph{aromatic}$\to$\{Phe,Tyr,Trp\}) matches the
+required compound to the candidate's substrate tokens. The \textbf{collapse policy}: for flagged
+substrate-ambiguity beliefs, place high confidence at the reaction class (EC-3) and hold the
+substrate at high uncertainty, deferring it to fitness/structure --- the $P(R\mid\evid)$ move.
+
+\subsection{Validation methodology}
+
+Channels are assessed by cross-channel agreement on the $62$ curated genes, never by conformity.
+For each curated gene with an EC we mark RAST right/wrong (EC match to the curated gold) and
+cross-tabulate against the decision; the target protein is excluded from its own anchors and
+held out of any threshold fitting.
+
+\section{Integrated results}
+
+\subsection{Calibration coverage}
+
+Curation reaches only $8.3\%$ of informative features and $21.3\%$ of corpus ECs (median two
+labels per EC), so per-function calibration is infeasible; reliability is estimated pooled per
+method, augmented by corpus-internal family purity. In a reaction-level source comparison the
+gold curation attains the highest reaction precision ($0.368$) but low recall; RAST and KOFAM
+sit near $0.19$ and $0.25$ precision---consistent with annotation being a noisy map to reactions.
+
+\subsection{Channel S}
+
+The strength quantile distributes with $p_{10}/p_{50}/p_{90}=0.20/0.69/0.94$. The
+``weak$\Rightarrow$wrong'' hypothesis was tested on the curated genes and \emph{rejected}:
+median quantile is $0.698$ for RAST-correct vs.\ $0.751$ for RAST-wrong, and
+$\operatorname{AUC}(1-q\Rightarrow\text{wrong})=0.40$. This is the intended behaviour---strength
+is confidence, not correctness (e.g.\ a wrong aspartate-aminotransferase call scores $q=0.92$).
+
+\subsection{Channel G}
+
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+level & clusters & pure (multi-member) & members in mixed \\
+\midrule
+$\ell=0.90$ & $136{,}180$ & $92.8\%$ ($\mathcal{H}\!=\!0$: $98.9\%$) & $6.3\%$ \\
+$\ell=0.50$ & $71{,}392$  & $79.2\%$ ($93.5\%$) & $21.7\%$ \\
+$\ell=0.30$ & $58{,}670$  & $70.8\%$ ($84.6\%$) & $42.7\%$ \\
+$\ell=0.00$ (old) & $56{,}995$ & $69.3\%$ & $46.9\%$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+$479$ target proteins have a non-self curated anchor; after entropy gating, $124$ are clean
+($93$ \textsc{confirm}, $29$ \textsc{contest}, $2$ \textsc{novel}). Validation against the $62$
+curated genes: $84\%$ coverage, and on the clean EC-comparable subset $19/20$ agree with
+curation with \emph{zero} false flips; gating removed the single harmful case. The channel
+independently re-discovers the curation confusion roles (Enoyl-CoA hydratase, 3-ketoacyl-CoA
+thiolase, NADP malic enzyme, $\dots$).
+
+\subsection{Channel N}
+
+On the target ($5{,}017$ features): \textsc{high} $2{,}015$, \textsc{medium} $232$,
+\textsc{low} $131$, \textsc{unscored} $2{,}639$; $559$ \code{better\_alt=YES} plus $132$
+conformity-\textsc{low} give $600$ contradictions of RAST from genomic context alone. A
+tokenization ablation (leave-one-genome-out, masked-centre recall) showed a hybrid RAST+InterPro
+vocabulary makes $1{,}021$ centres testable vs.\ the baseline's $652$ ($+57\%$), recovering $115$
+RAST-hypothetical genes at recall@$1=0.90$.
+
+\subsection{Channel KOFAM}
+
+Of $4{,}964$ proteins, $54\%$ receive a KO ($46\%$ silent); $1{,}055/1{,}936$ target KOs carry
+an EC. Where both have an EC, RAST and KOFAM \emph{agree $91\%$} ($816/893$). KOFAM corrected
+only $1/32$ curated genes (vs.\ $5$ for clusters), confirming correlation with RAST. The
+strength cross-tab exposed that of $77$ EC-disagreements, $48$ are spurious (same protein,
+different EC string---FtsI, RuvB, topoisomerase III); only $29$ are genuine after the name guard.
+
+\subsection{Channel P --- phenotype}
+
+\emph{Direct fitness (primary).} $1{,}621/3{,}935$ genes ($41\%$) have a specific phenotype, and
+$79\%$ of target features have fitness data. For catabolic genes the readout is near-direct: on
+the curated set the required condition matches the curated substrate in $\mathbf{39/46}$
+($\mathbf{85\%}$) of scorable genes (e.g.\ lactate DH$\to$L-lactate, arginase$\to$L-arginine,
+glucose transporter$\to$glucose, aromatic AT$\to$Phe/Tyr); the $7$ ``misses'' are all
+\emph{pathway-level}, not errors (fitness names the pathway's input metabolite while the enzyme
+acts a step downstream). Crucially it resolves the substrate homology cannot: \code{Ac3H11\_1358}
+$\to$ Leu/Ile $\Rightarrow$ BCAA (EC 2.6.1.42), \code{Ac3H11\_1015} $\to$ Phe/Tyr $\Rightarrow$
+aromatic (EC 2.6.1.57).
+
+\emph{GSM (secondary).} Of $135$ flagged genes, $10$ are RAST-phenotype-wrong; \textbf{six were
+not contested by the sequence fusion} ($5$ \textsc{confirm}, $1$ \textsc{weak}) and moved to
+\textsc{contest} --- direct evidence of recall orthogonal to sequence (Phosphonate$\to$Phosphate
+transporter PhnC; Succinate-semialdehyde DH$\to$Aldehyde DH B).
+
+\subsection{Promiscuity handling: reorganising the CONTEST queue}
+
+EC-prefix collapse splits the $581$ \textsc{contest} cases into $66$ \emph{reaction-class
+conflicts} (genuine reannotations), $145$ \emph{substrate ambiguities} ($69\%$ of the $211$
+EC-comparable; reaction class agreed, substrate uncertain), and $370$ \emph{no-EC}
+(transporters/regulators). InterPro corroborates: $70$ \textsc{contest} proteins are
+promiscuity-prone (generic family + family-EC-mult $\ge3$), and $37$ are both substrate-ambiguity
+\emph{and} promiscuity-prone --- the two independent signals agree. The fitness resolver auto-picks
+the substrate for the clean direct-catabolic case (1358 $\to$ 2.6.1.42); recall is currently
+limited by name-matching (Section~\ref{sec:promisc}, future work).
+
+\paragraph{Convergent-fold finding.} \code{Ac3H11\_1358} is a class-I/II fold (IPR004839) but its
+curated function (BCAA transaminase, EC 2.6.1.42) belongs canonically to the \emph{class-IV} fold
+(IPR001544; the genome's dedicated BCAA gene \code{Ac3H11\_3369}). Same EC, different fold:
+\emph{convergent function}. No sequence/profile method can transfer this; the cluster anchors that
+suggested 2.6.1.42 were \emph{borrowed} from paralogs at low identity. The admissibility gate
+correctly marked it not-clean; only fitness resolves it (full case study:
+\code{case\_studies/Ac3H11\_1358\_aminotransferase.tex}).
+
+\subsection{Fusion}
+
+\begin{center}
+\begin{tabular}{lr}
+\toprule
+decision & count \\
+\midrule
+\textsc{weak}    & $2{,}412$ ($49\%$) \\
+\textsc{confirm} & $1{,}969$ ($40\%$) \\
+\textsc{contest} & $581$ (single $567$ / multi\_split $11$ / \textbf{multi\_agree} $3$) \\
+\textsc{novel}   & $2$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The three \emph{multi\_agree} hypotheses---Uricase$\to$allantoinase, Acetyl-CoA
+hydrolase$\to$succinyl-CoA:acetate transferase, phenylacetaldehyde DH$\to$aldehyde DH---are
+backed by $\ge2$ independent channels concurring on the replacement. The \emph{multi\_split}
+tier is the reaction-fluidity frontier (GST/crotonase/acyl-CoA superfamilies): channels agree
+$\fz$ is wrong but disagree on the specific reaction.
+
+\subsection{Cross-channel validation}
+
+On the $62$ curated genes (EC-comparable, $n=32$):
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+decision & RAST\_right & RAST\_wrong \\
+\midrule
+\textsc{confirm} & $20$ & $5$ \\
+\textsc{contest} & $0$  & $3$ \\
+\textsc{weak}    & $3$  & $1$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textsc{contest} agrees with curation on $3/3$ as RAST-wrong; \textsc{confirm} on $20/25$
+($80\%$) as RAST-right. The $5$ \textsc{confirm} misses are cases where every independent channel
+was silent or shared RAST's error---high precision, modest recall.
+
+\subsection{Key empirical findings}
+
+\begin{enumerate}[noitemsep]
+  \item Hit strength is confidence, not correctness ($\mathrm{AUC}=0.40$): validate channels
+        before building on them.
+  \item No source is ground truth; ``validation'' is cross-channel agreement, and disagreement
+        is triaged, never auto-charged to the model.
+  \item EC mismatch $\neq$ functional disagreement (a $\sim2\times$ overcount); require name
+        divergence on every EC-based channel.
+  \item Do not double-count correlated channels: RAST and KOFAM are both HMM and concur on
+        shared errors; cluster, neighbourhood, and phenotype are the independent discriminators.
+  \item Independent evidence types catch different errors---proven by phenotype recovering
+        sequence-missed reannotations.
+  \item EC does not map onto sequence in promiscuous superfamilies; $69\%$ of EC-comparable
+        contests are \emph{substrate ambiguities} within one reaction class, not misannotations,
+        and should collapse to the reaction class rather than fabricate a substrate.
+  \item Function can be \emph{convergent} (same EC, different fold; e.g.\ class-I AT doing a
+        class-IV reaction); no homology/profile method can resolve it.
+  \item \textbf{Direct RB-TnSeq fitness is the strongest channel:} for catabolic genes the
+        required condition is the function ($85\%$ match to curated substrate), and it resolves
+        the substrate that homology cannot. It should be the primary phenotype channel; beliefs
+        are subjective-logic opinions so ``no evidence'' (\textsc{weak}) is distinct from
+        ``conflicting evidence'' (\textsc{contest}).
+\end{enumerate}
+
+\section{Issues, concerns, and limitations}
+
+\paragraph{Statistical power.} The EC-comparable curated set is small ($n\approx32$), and the
+multi-channel intersection overlaps only one curated gene; \textsc{contest} precision figures are
+directional, not powered. The strongest hypotheses rest on mechanism plus dual-channel
+convergence, not on the $62$-gene check.
+
+\paragraph{Coverage and recall.} Roughly $49\%$ of proteins land in \textsc{weak} because
+$\sim46\%$ are KOFAM-silent and $\sim52\%$ neighbourhood-unscored; the framework is recall-limited
+by channel coverage. The phenotype channel is sparse (metabolic genes touched by the media panel).
+
+\paragraph{EC granularity and EC-less functions.} Only $\sim26\%$ of corpus functions and
+$54\%$ of target KOs carry an EC; transporters and regulators (a large fraction of the curated
+gold lacks an EC) cannot be scored by EC and need a string/semantic comparator.
+
+\paragraph{Correlated evidence.} The independence weights are hand-set, not estimated; a
+principled correlation model (e.g.\ a factor graph) would replace the $0.5$ down-weighting of
+KOFAM and the implicit independence assumptions among the remaining channels.
+
+\paragraph{Model-mediated phenotype (GSM layer).} The secondary GSM signal inherits gap-filling
+and model-topology artefacts; a ``wrong'' verdict can reflect a model effect rather than a
+function error. We mitigate by using one boolean vote per gene, and demote it below the direct
+fitness layer.
+
+\paragraph{Phenotype is silent for non-catabolic genes.} Direct fitness resolves a substrate only
+when that substrate is a tested growth condition (amino-acid / sugar catabolism, a stress).
+Biosynthetic, central-metabolism and house-keeping genes show no specific phenotype; $\sim73\%$ of
+substrate-ambiguity contests have no fitness compound and cannot be resolved this way.
+
+\paragraph{Substrate-resolution recall.} Auto-resolution currently matches the required compound
+to candidate \emph{function names}, which is brittle (only $1/145$ substrate-ambiguity contests
+resolved). The fix is an EC/KO$\to$substrate knowledge base (KEGG/RHEA reactions) plus pathway
+membership so downstream enzymes inherit their pathway's compound --- left as a knowledge-modelling
+task.
+
+\paragraph{Independence / leakage (revised).} The target is the Fitness Browser strain, the cluster
+set includes the curated sequences, and the curation \emph{and} GSM labels both derive from the
+same fitness experiment. The experiment is the ground; curation, GSM and our fitness channel are
+interpretations of it. We exclude each protein from its own anchors and hold out evaluation
+organisms, but ``agreement with curation'' must not be read as independent validation.
+
+\paragraph{Neighbourhood is a hard-label v0.} The deployed estimator uses argmax RAST labels for
+neighbours, risking self-confirmation; the planned soft-count refactor (expected counts under the
+current posterior) is implemented-ready but deferred, and the favourable leave-one-genome-out
+ablation is optimistic for cross-genus transfer.
+
+\paragraph{Calibration.} v1 produces ranks and agreement, not a calibrated posterior;
+per-function calibration is infeasible at $8\%$ label coverage. Pooled-per-method calibration,
+family-purity features, and conformal abstention for the unsupported tail remain to be built.
+
+\paragraph{Leakage.} The target is the Fitness Browser strain and the cluster set includes the
+curated sequences; we exclude each protein from its own anchors and hold evaluation organisms out
+of any fitting, but vigilance is required as more curation is folded in.
+
+\paragraph{Reproducibility / engineering.} The editable \code{modelseed\_vault} package is
+installed without recording in the project lockfile; the neighbourhood estimator's serialization
+was added in v1 (replacing a missing loader); two backward-compatible package fixes await
+upstream commit.
+
+\section{Future work}
+
+\begin{itemize}[noitemsep]
+  \item \textbf{Reaction-level $P(R\mid\evid)$} from the GSM assets (gene$\to$source$\to$reaction
+        GPR, per-source reaction precision/recall, gene$\times$media conflict tables): resolves
+        the \emph{multi\_split} frontier and realises the \texttt{inner\_loop} reaction goal.
+  \item \textbf{Neighbourhood soft-count refactor} (now unblocked: the estimator loads and
+        serializes in the v1 environment).
+  \item \textbf{Weight/threshold tuning} via curated cross-validation, and a correlation-aware
+        aggregator replacing hand-set weights.
+  \item \textbf{EC/KO$\to$substrate knowledge base} (KEGG/RHEA) + pathway membership (modules or
+        cofitness) to automate fitness-based substrate resolution beyond name-matching.
+  \item \textbf{Borrowed-anchor guard}: admit a cluster anchor only if it co-clusters with the
+        target at the target's pure (zero-entropy) level, so homology abstains on divergent
+        paralogs and fitness carries them.
+  \item \textbf{Multinomial / EC-3-collapsed beliefs}: spread the opinion's disbelief mass over
+        named substrate candidates, with mass concentrated at the reaction class.
+  \item \textbf{Belief store} persisting opinions with their evidence DAG, aligned with the Vault
+        \code{/belief} endpoint, and \textbf{EM loop coupling} feeding $P_{t+1}$ back into the
+        corpus statistics.
+\end{itemize}
+
+\paragraph{Artifacts.} \code{sequence\_evidence/contest\_decisions.parquet} (final decisions),
+per-channel parquets and findings notes, and \code{fusion.py} (tunable weights at the top).
+
+\end{document}

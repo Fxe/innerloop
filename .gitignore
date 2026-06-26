@@ -1,2 +1,4 @@
 .ipynb_checkpoints
 modelseed-vault-api/
+v1/data
+*.parquet

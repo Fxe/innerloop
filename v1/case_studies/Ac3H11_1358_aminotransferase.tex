@@ -1,0 +1,201 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\rast}{\textsc{rast}}
+\newcommand{\Hb}{\mathcal{H}}
+
+\title{Case Study: Aminotransferase Superfamily Confounding in\\
+Cluster-Based Re-annotation\\[4pt]
+\large \code{Ac3H11\_1358} --- when the right EC comes from a borrowed anchor}
+\author{Inner Loop --- evidence review}
+\date{2026-06-25}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We trace, step by step, a single target gene whose cluster (homology) channel produces the
+\emph{correct} re-annotation EC for the \emph{wrong} reason. The case isolates three coupled
+phenomena that bound the cluster channel: (i) a PLP class-I aminotransferase superfamily that
+collapses into one cluster at low identity; (ii) curated ``anchors'' that are \emph{borrowed}
+from paralogous sub-families rather than from the target's own sub-family; and (iii) a protein
+whose experimentally-determined function does not match its sequence sub-family
+(substrate promiscuity / paralog drift). The phenotype channel, not homology, carries the
+truth. The admissibility gate correctly flags the cluster evidence as not-clean; we propose a
+\emph{borrowed-anchor} guard that would make that abstention principled rather than accidental.
+\end{abstract}
+
+\section{The gene and the conflict}
+
+\begin{center}
+\begin{tabular}{@{}p{2.6cm}p{10.4cm}@{}}
+\toprule
+field & value \\
+\midrule
+\code{feature\_id} & \code{acidovorax\_3H11:Ac3H11\_1358} \\
+\code{protein\_h} & \code{9c9fcd57\dots} \\
+\rast{} (current, $F_0$) & \emph{Alpha-aminoadipate aminotransferase (EC 2.6.1.39)} @ Leucine transaminase (EC 2.6.1.6) @ Valine transaminase \\
+\rast{} strength & $w_0=235.3$, GTDB quantile $=0.76$ (\textbf{strong}) \\
+original (Fitness Browser) & Valine--pyruvate aminotransferase (EC 2.6.1.66) \\
+\textbf{curated (gold)} & \textbf{L-leucine transaminase; L-isoleucine transaminase (EC 2.6.1.42)} \\
+curation comment & ``specifically important in nitrogen source L-Isoleucine; L-Leucine \dots glutamate is probably the physiological amino group donor'' \\
+KOFAM & K05825 \\
+phenotype (GSM) & RAST wrong in $8$ media, right in $1$; right source \code{fitness\_browser\_desc} \\
+\midrule
+system decision & \textsc{contest} (\code{multi\_split}); opinion $(b,d,u)=(0.31,0.39,0.31)$ \\
+suggested alternative & EC 2.6.1.42 ; 2.6.1.57 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent The conflict in one line: \rast{} confidently calls EC 2.6.1.39, but the curated truth
+(from mutant fitness) is EC 2.6.1.42. We ask what the cluster channel does and why.
+
+\section{Step 1 --- the multi-resolution cluster of \code{Ac3H11\_1358}}
+
+We read the gene's cluster at each MMseqs identity level, count member \rast{} functions, compute
+$\Hb_\text{bits}=-\sum_f p(f)\log_2 p(f)$, and list curated anchors (self excluded for evidence).
+
+\begin{center}
+\begin{tabular}{@{}llrp{5.3cm}rl@{}}
+\toprule
+level & rep & size & member \rast{} functions (count) & $\Hb$ & non-self anchors \\
+\midrule
+id90 & \code{050c9d} & 50  & Alpha-aminoadipate AT (49) & 0.00 & --- (self only) \\
+id50 & \code{dfd8de} & 103 & Alpha-aminoadipate AT (102) & 0.00 & --- (self only) \\
+id30 & \code{dfd8de} & 204 & Alpha-aminoadipate AT (102); Aspartate AT (99) & \textbf{1.00} & BCAA AT 2.6.1.42 ($\times2$); Aromatic AT 2.6.1.57 ($\times1$) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Two facts matter:
+\begin{enumerate}[noitemsep]
+  \item At the tight levels (id90, id50) the cluster is \textbf{pure} \emph{Alpha-aminoadipate AT}
+        ($\Hb=0$) --- but its only curated member is the gene itself (\textbf{self}), which is
+        excluded. So there is \emph{no usable anchor} at id90/id50.
+  \item Only at id30 do non-self anchors appear --- but id30 is where the cluster \textbf{merges}
+        a second sub-family (\emph{Aspartate AT}), giving a $\approx$50/50 split and
+        $\Hb=1.0$~bit (maximum for two classes).
+\end{enumerate}
+The anchors that finally provide a candidate (EC 2.6.1.42, 2.6.1.57) therefore arrive \emph{only}
+at the noisy, merged level.
+
+\section{Step 2 --- the admissibility gate}
+
+The cluster channel admits an anchor as ``clean'' only if
+\[
+  \text{admissible}=\bigl[\Hb(\mathcal C)\le 0.5\bigr]\wedge\bigl[\text{EC}(A)\ \text{consistent}\bigr].
+\]
+For id30: $\Hb=1.0>0.5$ \textbf{fails}, and the anchor EC set $\{2.6.1.42,\,2.6.1.57\}$ is
+\textbf{inconsistent}. Both conjuncts are false $\Rightarrow$ \textbf{not clean}
+(\code{low\_entropy=False}, \code{anchor\_ec\_consistent=False}, \code{clean=False}). The gate is
+\emph{correctly} withholding confidence. The candidate is still emitted as \textsc{contest}
+(\rast{} 2.6.1.39 $\neq$ anchors), but at low confidence.
+
+\section{Step 3 --- where do those anchor functions live in this genome?}
+
+The anchors suggest EC 2.6.1.42 (BCAA) and 2.6.1.57 (aromatic). The genome \emph{already realises}
+both functions in \emph{dedicated} genes, each with its own clean cluster:
+
+\begin{center}
+\begin{tabular}{@{}lllrp{4.6cm}rr@{}}
+\toprule
+gene & \rast{} ($q$) & level & size & member functions (count) & $\Hb$ & anchors \\
+\midrule
+\multirow{3}{2.3cm}{\code{Ac3H11\_3369}\\ BCAA 2.6.1.42\\ ($q=0.93$)}
+ & & id90 & 33 & BCAA AT 2.6.1.42 (32) & 0.00 & 0 \\
+ & & id50 & 64 & BCAA AT 2.6.1.42 (61) & 0.00 & 2 (2.6.1.42) \\
+ & & id30 & 73 & BCAA AT 2.6.1.42 (61); aminotransferase class IV (6) & 0.44 & 5 (2.6.1.42) \\
+\midrule
+\multirow{3}{2.3cm}{\code{Ac3H11\_4115}\\ aromatic 2.6.1.57\\ ($q=0.42$)}
+ & & id90 & 79  & Aromatic AT 2.6.1.57 (2); Biosynth.\ aromatic AT (77) & 0.17 & 0 \\
+ & & id50 & 97  & (8; 87) & 0.42 & 2 (2.6.1.57) \\
+ & & id30 & 104 & (8; 87) & 0.42 & 9 (2.6.1.57) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent \textbf{Crucially, all three genes occupy different id30 clusters}
+(\code{Ac3H11\_1358}$\to$\code{dfd8de}, \code{Ac3H11\_3369}$\to$\code{ede515},
+\code{Ac3H11\_4115}$\to$\code{dbb119}). The dedicated BCAA and aromatic genes are \emph{not}
+in \code{Ac3H11\_1358}'s cluster; their functions are cleanly, independently anchored elsewhere.
+The 2.6.1.42 / 2.6.1.57 anchors inside \code{Ac3H11\_1358}'s id30 cluster are therefore
+\textbf{cross-organism curated genes borrowed into the broad class-I aminotransferase cluster}, not
+this genome's own copies. The candidate functions are not specific to \code{Ac3H11\_1358}'s
+sequence sub-family --- they are the generic functional repertoire of the superfamily.
+
+\section{Step 4 --- interpretation: sequence sub-family $\neq$ function}
+
+By sequence, \code{Ac3H11\_1358} belongs to the \emph{Alpha-aminoadipate AT} sub-family (pure at
+id50). By experiment (mutant fitness), it functions as a \emph{branched-chain (Leu/Ile)
+transaminase}, EC 2.6.1.42. These disagree because PLP class-I aminotransferases are broadly
+substrate-promiscuous and have undergone repeated paralogous drift: the same fold serves
+2.6.1.39 / 2.6.1.1 / 2.6.1.42 / 2.6.1.57 in different lineages, so \textbf{EC numbers do not map
+onto sequence clusters} at any single identity threshold:
+\begin{itemize}[noitemsep]
+  \item tight cluster (id50) $\Rightarrow$ ``Alpha-aminoadipate AT'' --- \rast{}'s call, \emph{wrong};
+  \item loose cluster (id30) $\Rightarrow$ ``some class-I aminotransferase'' --- ambiguous (2.6.1.42 \emph{or} 2.6.1.57);
+  \item only the \textbf{phenotype} (Leu/Ile required as N source) pins it to EC 2.6.1.42.
+\end{itemize}
+This is the \emph{reaction-fluidity / promiscuity} case that motivates the move from $P(F\mid g,E)$
+to $P(R\mid E)$: homology cannot resolve a promiscuous paralog; the experimentally-grounded channel
+must.
+
+\section{Step 5 --- what the system did, and why it is almost-right}
+
+The fusion produced \textsc{contest} (not-clean), opinion $(b,d,u)=(0.31,0.39,0.31)$, with the
+contradiction carried by the \textbf{phenotype} channel ($8$ media wrong) and the (borrowed,
+not-clean) cluster anchors; the suggested EC list (2.6.1.42; 2.6.1.57) happened to include the
+correct 2.6.1.42 because the BCAA anchors outnumber the aromatic one. So the framework reached the
+right neighbourhood, but the cluster evidence did so by \emph{borrowed} anchors and a coin-flip
+majority --- not by specific homology to \code{Ac3H11\_1358}. The admissibility gate's not-clean
+verdict is exactly the right epistemic state: \emph{worth flagging, not to be trusted as homology}.
+
+\section{Proposed refinement --- the borrowed-anchor guard}
+
+Weight an anchor by how \emph{specifically} it co-clusters with the target. Formally, admit anchor
+$a$ for target $g$ only if $a$ and $g$ share a cluster at $g$'s \textbf{tightest pure level}, i.e.
+\[
+  \text{specific}(a,g)=\bigl[\,a\in\mathcal C_{\ell^\star_{\text{pure}}}(g)\,\bigr],\qquad
+  \ell^\star_{\text{pure}}=\max\{\ell:\Hb(\mathcal C_\ell(g))=0\}.
+\]
+\begin{itemize}[noitemsep]
+  \item For \code{Ac3H11\_3369}: the 2.6.1.42 anchors co-cluster at id50 ($\Hb=0$) $\Rightarrow$
+        \emph{specific}, trusted.
+  \item For \code{Ac3H11\_1358}: the 2.6.1.42 / 2.6.1.57 anchors appear only at id30, not in the
+        pure id50 cluster $\Rightarrow$ \emph{borrowed}, discounted.
+\end{itemize}
+\paragraph{Honest limitation.} Applying the guard makes the cluster channel \textbf{abstain} for
+\code{Ac3H11\_1358} --- which is correct, because homology genuinely cannot resolve this gene. The
+re-annotation must then come from the \textbf{phenotype} channel alone. That is the right division
+of labour: homology should be silent on promiscuous paralogs, and the experimental channel should
+carry them. The guard converts an accidental right-answer into a principled abstention plus a
+phenotype-driven call.
+
+\section{Takeaways}
+
+\begin{enumerate}[noitemsep]
+  \item EC numbers do not map onto sequence clusters in promiscuous superfamilies (class-I
+        aminotransferases): the same cluster level mixes 2.6.1.39 / 2.6.1.1, and the curated
+        repertoire spans 2.6.1.42 / 2.6.1.57.
+  \item Cluster anchors can be \emph{borrowed} across paralogs at low identity; an anchor's EC is
+        only trustworthy if it co-clusters with the target at the target's pure level.
+  \item When a gene's sequence sub-family disagrees with its experimental function (promiscuity /
+        paralog drift), \textbf{phenotype is the resolving channel}; homology should abstain.
+  \item The admissibility gate ($\Hb\le0.5\wedge$ EC-consistent) already protects against this
+        confound (not-clean here); the borrowed-anchor guard would make the abstention explicit.
+\end{enumerate}
+
+\paragraph{Artifacts.} Evidence DAG: \code{data/processed/evidence\_dag/Ac3H11\_1358.json}
+(view via \code{evidence\_viewer.html}). Exploration notebook: \code{belief/Ac3H11\_1358.ipynb}.
+
+\end{document}
